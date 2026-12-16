@@ -52,6 +52,8 @@ export interface ConsoleServiceDeps {
   getPendingSubmissions(): PendingSubmissionRecord[]
   /** 待审投稿的类型判断 */
   pendingType(pending: PendingSubmissionRecord): string
+  /** 批量解析用户展示名，缺失项由调用方回退为用户 ID */
+  resolveNames(userIds: string[]): Promise<Map<string, string>>
   /** 通过预审：转正为瓶子（分配 ID、入海、写发布日志），由 glue 实现具体转正 */
   approvePending(pendingId: number, operator: string): Promise<ConsoleOpResult>
   /** 驳回预审：丢弃投稿与媒体文件，reason 为可留空的驳回理由 */
@@ -61,6 +63,7 @@ export interface ConsoleServiceDeps {
 export interface ConsoleBottleSummary {
   id: number
   authorId: string
+  authorName: string
   type: string
   title: string | null
   preview: string
@@ -75,6 +78,7 @@ export interface ConsoleReviewView {
   /** 留言在瓶子 review 数组中的原始下标，删除操作回传该值 */
   index: number
   userId: string
+  userName: string
   text: string | null
   images: Array<string | null>
   isDel: boolean
@@ -84,6 +88,7 @@ export interface ConsoleReviewView {
 export interface ConsoleBottleDetail {
   id: number
   authorId: string
+  authorName: string
   type: string
   title: string | null
   text: string | null
@@ -126,6 +131,7 @@ export interface ListBottlesResult {
 export interface ConsolePendingSummary {
   pendingId: number
   authorId: string
+  authorName: string
   type: string
   title: string | null
   preview: string
@@ -136,6 +142,7 @@ export interface ConsolePendingSummary {
 export interface ConsolePendingDetail {
   pendingId: number
   authorId: string
+  authorName: string
   type: string
   title: string | null
   text: string | null
@@ -148,6 +155,10 @@ export interface ConsolePendingDetail {
 export interface ListPendingResult {
   total: number
   pendings: ConsolePendingSummary[]
+}
+
+export interface ListPendingQuery {
+  search?: string
 }
 
 export type ConsoleOpResult = { ok: true } | { ok: false; reason: string }
@@ -179,10 +190,33 @@ function buildPreview(content: DiftInfo['content']): string {
   return '[空瓶子]'
 }
 
-function matchesSearch(bottle: DiftInfo, search: string): boolean {
+function displayedName(userId: string | undefined, names: Map<string, string>, fallback: string): string {
+  if (!userId) return fallback
+  return names.get(userId) || userId
+}
+
+function matchesSearch(bottle: DiftInfo, search: string, names: Map<string, string>): boolean {
   const query = search.trim()
   if (!query) return true
-  return String(bottle.id).includes(query) || (bottle.userId ?? '').includes(query)
+  const lowered = query.toLocaleLowerCase()
+  const authorName = names.get(bottle.userId) ?? ''
+  return String(bottle.id).includes(query)
+    || (bottle.userId ?? '').includes(query)
+    || authorName.toLocaleLowerCase().includes(lowered)
+}
+
+function pendingMatchesSearch(
+  pending: PendingSubmissionRecord,
+  search: string,
+  names: Map<string, string>,
+): boolean {
+  const query = search.trim()
+  if (!query) return true
+  const lowered = query.toLocaleLowerCase()
+  const authorName = names.get(pending.userId) ?? ''
+  return String(pending.pendingId).includes(query)
+    || pending.userId.includes(query)
+    || authorName.toLocaleLowerCase().includes(lowered)
 }
 
 export class ConsoleService {
@@ -205,13 +239,18 @@ export class ConsoleService {
     }
   }
 
-  listPending(): ListPendingResult {
-    const pendings = this.deps.getPendingSubmissions()
+  async listPending(query: ListPendingQuery = {}): Promise<ListPendingResult> {
+    const search = query.search?.trim() ?? ''
+    const candidates = this.deps.getPendingSubmissions()
+    const names = await this.deps.resolveNames(candidates.map(item => item.userId))
+    const pendings = candidates
+      .filter(pending => pendingMatchesSearch(pending, search, names))
       .slice()
       .sort((a, b) => b.pendingId - a.pendingId)
       .map((pending) => ({
         pendingId: pending.pendingId,
         authorId: pending.userId,
+        authorName: displayedName(pending.userId, names, '匿名'),
         type: this.deps.pendingType(pending),
         title: pending.content.title ?? null,
         preview: buildPreview(pending.content),
@@ -221,12 +260,14 @@ export class ConsoleService {
     return { total: pendings.length, pendings }
   }
 
-  getPending(pendingId: number): ConsolePendingDetail | null {
+  async getPending(pendingId: number): Promise<ConsolePendingDetail | null> {
     const pending = this.deps.getPendingSubmissions().find((item) => item.pendingId === pendingId)
     if (!pending) return null
+    const names = await this.deps.resolveNames([pending.userId])
     return {
       pendingId: pending.pendingId,
       authorId: pending.userId,
+      authorName: displayedName(pending.userId, names, '匿名'),
       type: this.deps.pendingType(pending),
       title: pending.content.title ?? null,
       text: pending.content.text ?? null,
@@ -251,15 +292,21 @@ export class ConsoleService {
     return await this.deps.rejectPending(pendingId, operator, reason)
   }
 
-  listBottles(query: ListBottlesQuery = {}): ListBottlesResult {
+  async listBottles(query: ListBottlesQuery = {}): Promise<ListBottlesResult> {
     const filter: ConsoleFilter = query.filter === 'reported' || query.filter === 'banned' ? query.filter : 'all'
     const pageSize = Math.min(Math.max(Math.floor(query.pageSize) || DEFAULT_PAGE_SIZE, 1), MAX_PAGE_SIZE)
-    const filtered = this.deps.getBottles()
+    const search = query.search?.trim() ?? ''
+    const candidates = this.deps.getBottles()
       .filter((bottle) => {
         if (filter === 'banned' && bottle.show) return false
         if (filter === 'reported' && !reportPendingFor(this.deps, bottle)) return false
-        return matchesSearch(bottle, query.search ?? '')
+        return true
       })
+    let names = search
+      ? await this.deps.resolveNames(candidates.map(bottle => bottle.userId))
+      : new Map<string, string>()
+    const filtered = candidates
+      .filter(bottle => matchesSearch(bottle, search, names))
       .sort((a, b) => {
         if (filter === 'reported') {
           const diff = reportCountFor(this.deps, b) - reportCountFor(this.deps, a)
@@ -269,20 +316,29 @@ export class ConsoleService {
       })
     const page = Math.max(Math.floor(query.page) || 1, 1)
     const start = (page - 1) * pageSize
+    const pageBottles = filtered.slice(start, start + pageSize)
+    if (!search) {
+      names = await this.deps.resolveNames(pageBottles.map(bottle => bottle.userId))
+    }
     return {
       total: filtered.length,
       page,
       pageSize,
-      bottles: filtered.slice(start, start + pageSize).map((bottle) => this.toSummary(bottle)),
+      bottles: pageBottles.map((bottle) => this.toSummary(bottle, names)),
     }
   }
 
-  getBottle(id: number): ConsoleBottleDetail | null {
+  async getBottle(id: number): Promise<ConsoleBottleDetail | null> {
     const bottle = this.deps.getBottles().find((item) => item.id === id)
     if (!bottle) return null
+    const names = await this.deps.resolveNames([
+      bottle.userId,
+      ...(bottle.review ?? []).map(review => review.userId ?? ''),
+    ])
     return {
       id: bottle.id,
       authorId: bottle.userId ?? '',
+      authorName: displayedName(bottle.userId, names, '匿名'),
       type: this.deps.bottleType(bottle),
       title: bottle.content.title ?? null,
       text: bottle.content.text ?? null,
@@ -298,6 +354,7 @@ export class ConsoleService {
       reviews: (bottle.review ?? []).map((review, index) => ({
         index,
         userId: review.userId ?? '',
+        userName: displayedName(review.userId, names, '匿名用户'),
         text: review.text ?? null,
         images: (review.image ?? []).map((url) => this.deps.mediaResolver(url, 'image')),
         isDel: Boolean(review.isDel),
@@ -376,10 +433,11 @@ export class ConsoleService {
     return { ok: true }
   }
 
-  private toSummary(bottle: DiftInfo): ConsoleBottleSummary {
+  private toSummary(bottle: DiftInfo, names: Map<string, string>): ConsoleBottleSummary {
     return {
       id: bottle.id,
       authorId: bottle.userId ?? '',
+      authorName: displayedName(bottle.userId, names, '匿名'),
       type: this.deps.bottleType(bottle),
       title: bottle.content.title ?? null,
       preview: buildPreview(bottle.content),

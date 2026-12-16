@@ -35,6 +35,7 @@ interface UapisQqUserInfo {
 
 const UAPIS_QQ_USERINFO_URL = 'https://uapis.cn/api/v1/social/qq/userinfo'
 export const DEFAULT_QQ_NICKNAME_CACHE_TTL = 60 * 60 * 1000
+const DISPLAY_NAME_CONCURRENCY = 4
 const QQ_PLATFORMS = new Set(['qq', 'onebot'])
 const qqNicknameCache = new Map<string, { cachedAt: number, value: Promise<string> }>()
 
@@ -82,6 +83,81 @@ function pickUapisQqNickname(response: unknown): string {
 
 export function isNumericQqUserId(platform: string, userId: string): boolean {
   return QQ_PLATFORMS.has(platform) && /^\d+$/.test(userId)
+}
+
+function validDisplayName(value: unknown, userId: string): string {
+  const name = sanitizeDisplayName(value)
+  return name && name !== userId ? name : ''
+}
+
+export interface DisplayNameBatchResolverOptions {
+  readDatabaseNames(userIds: string[]): Promise<Map<string, string>>
+  resolveBotName(userId: string): Promise<string>
+  http?: QqNicknameHttpClient
+  uapisApiKey?: string
+  cacheTtlMs?: number
+  enableQqNicknameApi?: boolean | (() => boolean)
+  concurrency?: number
+}
+
+export function createDisplayNameBatchResolver(options: DisplayNameBatchResolverOptions) {
+  return async (userIds: string[]): Promise<Map<string, string>> => {
+    const ids = [...new Set(userIds.filter(Boolean))]
+    const names = new Map<string, string>()
+    if (!ids.length) return names
+
+    try {
+      const storedNames = await options.readDatabaseNames(ids)
+      for (const userId of ids) {
+        const name = validDisplayName(storedNames.get(userId), userId)
+        if (name) names.set(userId, name)
+      }
+    } catch {
+      // 用户库是可选来源，读取失败时继续尝试机器人查询。
+    }
+
+    const remaining = ids.filter(userId => !names.has(userId))
+    const concurrency = Math.min(
+      Math.max(1, Math.floor(options.concurrency ?? DISPLAY_NAME_CONCURRENCY)),
+      remaining.length,
+    )
+    if (!concurrency) return names
+
+    let cursor = 0
+    const worker = async () => {
+      while (cursor < remaining.length) {
+        const userId = remaining[cursor++]
+        let name = ''
+        try {
+          name = validDisplayName(await options.resolveBotName(userId), userId)
+        } catch {
+          // 单个机器人查询失败不影响其他用户继续解析。
+        }
+        if (
+          !name
+          && (
+            typeof options.enableQqNicknameApi === 'function'
+              ? options.enableQqNicknameApi()
+              : options.enableQqNicknameApi
+          )
+          && /^\d+$/.test(userId)
+        ) {
+          name = validDisplayName(
+            await fetchQqNicknameFromUapis(
+              userId,
+              options.uapisApiKey,
+              options.http,
+              options.cacheTtlMs,
+            ),
+            userId,
+          )
+        }
+        if (name) names.set(userId, name)
+      }
+    }
+    await Promise.all(Array.from({ length: concurrency }, () => worker()))
+    return names
+  }
 }
 
 export async function fetchQqNicknameFromUapis(

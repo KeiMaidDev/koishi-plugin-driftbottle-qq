@@ -3,7 +3,7 @@ import { store } from "@koishijs/client";
 import { defineComponent as defineComponent2, h as h2 } from "vue";
 
 // src/console-permission.ts
-var CONSOLE_PANEL_AUTHORITY = 1;
+var CONSOLE_PANEL_AUTHORITY = 4;
 
 // client/app.ts
 import { message, messageBox } from "@koishijs/client";
@@ -20,7 +20,7 @@ var unbanBottle = (id) => send("driftbottle-console/unban", id);
 var deleteReview = (id, reviewIndex) => send("driftbottle-console/delete-review", id, reviewIndex);
 var dismissReport = (id) => send("driftbottle-console/dismiss-report", id);
 var fetchMediaToken = () => send("driftbottle-console/media-token");
-var fetchPendingList = () => send("driftbottle-console/pending-list");
+var fetchPendingList = (query = {}) => send("driftbottle-console/pending-list", query);
 var fetchPendingDetail = (pendingId) => send("driftbottle-console/pending-detail", pendingId);
 var approvePending = (pendingId) => send("driftbottle-console/approve-pending", pendingId);
 var rejectPending = (pendingId, reason) => send("driftbottle-console/reject-pending", pendingId, reason);
@@ -63,6 +63,8 @@ var app_default = defineComponent({
     const audioBroken = ref(false);
     const mediaToken = ref("");
     const pendingList = ref(null);
+    const pendingSearchInput = ref("");
+    const pendingSearch = ref("");
     const pendingDetail = ref(null);
     const pendingDetailLoading = ref(false);
     const mediaUrl = (url) => {
@@ -97,7 +99,7 @@ var app_default = defineComponent({
     }
     async function refreshPending() {
       try {
-        pendingList.value = await fetchPendingList();
+        pendingList.value = await fetchPendingList({ search: pendingSearch.value });
       } catch (error) {
         message.error("加载待审投稿失败：" + errText(error));
       }
@@ -160,7 +162,7 @@ var app_default = defineComponent({
     const banBottle2 = (d) => confirmThen(`确认封禁瓶子 #${d.id} 吗？封禁后普通用户将无法捞到该瓶子，相关举报会被标记为已处理。`, () => banBottle(d.id), "已封禁");
     const unbanBottle2 = (d) => confirmThen(`确认解封瓶子 #${d.id} 吗？解封后该瓶子恢复对普通用户可见。`, () => unbanBottle(d.id), "已解封");
     const dismissReport2 = (d) => confirmThen(`确认忽略瓶子 #${d.id} 的举报吗？该瓶子不会被封禁，举报记录将闭环、不再重复提醒。`, () => dismissReport(d.id), "已忽略举报");
-    const deleteReview2 = (d, review) => confirmThen(`确认删除瓶子 #${d.id} 中 ${review.userId || "匿名用户"} 的留言吗？`, () => deleteReview(d.id, review.index), "留言已删除");
+    const deleteReview2 = (d, review) => confirmThen(`确认删除瓶子 #${d.id} 中 ${review.userName || review.userId || "匿名用户"} 的留言吗？`, () => deleteReview(d.id, review.index), "留言已删除");
     const approvePendingAction = async (pending) => {
       try {
         await messageBox.confirm(`确认通过待审投稿 #${pending.pendingId} 吗？通过后投稿将转正为瓶子入海。`, "操作确认", {
@@ -208,6 +210,10 @@ var app_default = defineComponent({
       query.search = searchInput.value.trim();
       query.page = 1;
     }
+    function applyPendingSearch() {
+      pendingSearch.value = pendingSearchInput.value.trim();
+      refreshPending();
+    }
     function onFilterChange(value) {
       query.filter = value;
       query.page = 1;
@@ -248,6 +254,10 @@ var app_default = defineComponent({
     }) : placeholder("图片不可用");
     const statusTag = (text, type) => h(el("el-tag"), { type, size: "small", style: "margin-left:6px" }, () => text);
     const column = (prop, label, props = {}) => h(el("el-table-column"), { prop, label, ...props });
+    const userCell = (name, userId, fallback = "匿名") => h("span", {
+      title: userId || fallback,
+      style: "display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
+    }, name || userId || fallback);
     const renderListPane = () => {
       const bottles = list.value?.bottles ?? [];
       return h("div", { style: "flex:1.4;min-width:280px" }, [
@@ -259,7 +269,9 @@ var app_default = defineComponent({
           style: "width:100%"
         }, () => [
           column("id", "ID", { width: 70 }),
-          column("authorId", "作者", { width: 140, showOverflowTooltip: true }),
+          h(el("el-table-column"), { label: "作者", width: 140 }, {
+            default: ({ row }) => userCell(row.authorName, row.authorId)
+          }),
           column("type", "类型", { width: 90 }),
           column("preview", "内容摘要", { showOverflowTooltip: true }),
           column("reviewCount", "留言", { width: 65 }),
@@ -303,7 +315,10 @@ var app_default = defineComponent({
           style: `border:1px solid #ebeef5;border-radius:4px;padding:8px 10px;${review.isDel ? "opacity:0.65;background:#fafafa;" : ""}`
         }, [
           h("div", { style: "display:flex;gap:8px;align-items:center;flex-wrap:wrap" }, [
-            h("span", { style: "font-weight:500" }, review.userId || "匿名用户"),
+            h("span", {
+              title: review.userId || "匿名用户",
+              style: "font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
+            }, review.userName || review.userId || "匿名用户"),
             h("span", { style: "font-size:12px;color:#909399" }, formatTime(review.creatTime)),
             review.isDel ? statusTag("已删除", "info") : null,
             !review.isDel ? h(el("el-button"), {
@@ -341,11 +356,11 @@ var app_default = defineComponent({
             d.reportPending ? "danger" : "info"
           ) : null
         ]),
-        h(
-          "div",
-          { style: "font-size:13px;color:#606266" },
-          `作者：${d.authorId || "匿名"}　·　发布于 ${formatTime(d.creatTime)}　·　被捞 ${d.getCount} 次`
-        ),
+        h("div", { style: "font-size:13px;color:#606266" }, [
+          "作者：",
+          h("span", { title: d.authorId || "匿名" }, d.authorName || d.authorId || "匿名"),
+          `　·　发布于 ${formatTime(d.creatTime)}　·　被捞 ${d.getCount} 次`
+        ]),
         h("div", { style: "display:flex;gap:8px;flex-wrap:wrap" }, [
           d.show ? h(el("el-button"), { size: "small", type: "danger", plain: true, onClick: () => banBottle2(d) }, () => "封禁瓶子") : h(el("el-button"), { size: "small", type: "success", plain: true, onClick: () => unbanBottle2(d) }, () => "解封瓶子"),
           d.reportPending ? h(el("el-button"), { size: "small", type: "warning", plain: true, onClick: () => dismissReport2(d) }, () => "忽略举报") : null
@@ -371,7 +386,9 @@ var app_default = defineComponent({
           style: "width:100%"
         }, () => [
           h(el("el-table-column"), { prop: "pendingId", label: "待审编号", width: 90 }),
-          h(el("el-table-column"), { prop: "authorId", label: "作者", width: 140, showOverflowTooltip: true }),
+          h(el("el-table-column"), { label: "作者", width: 140 }, {
+            default: ({ row }) => userCell(row.authorName, row.authorId)
+          }),
           h(el("el-table-column"), { prop: "type", label: "类型", width: 90 }),
           h(el("el-table-column"), { prop: "preview", label: "内容摘要", showOverflowTooltip: true }),
           h(el("el-table-column"), { label: "时间", width: 150 }, {
@@ -416,11 +433,11 @@ var app_default = defineComponent({
           statusTag(d.type, "primary"),
           d.notifyAuthor ? statusTag("订阅结果推送", "info") : null
         ]),
-        h(
-          "div",
-          { style: "font-size:13px;color:#606266" },
-          `作者：${d.authorId || "匿名"}　·　提交于 ${formatTime(d.createdAt)}`
-        ),
+        h("div", { style: "font-size:13px;color:#606266" }, [
+          "作者：",
+          h("span", { title: d.authorId || "匿名" }, d.authorName || d.authorId || "匿名"),
+          `　·　提交于 ${formatTime(d.createdAt)}`
+        ]),
         d.title ? h("div", { style: "font-weight:600" }, d.title) : null,
         d.text ? h("div", { style: "white-space:pre-wrap;font-size:14px;line-height:1.6" }, d.text) : null,
         d.images.length ? h("div", { style: "display:flex;gap:6px;flex-wrap:wrap" }, d.images.map((url, index) => mediaImage(url, index))) : null,
@@ -471,7 +488,7 @@ var app_default = defineComponent({
             ]),
             h(el("el-input"), {
               modelValue: searchInput.value,
-              placeholder: "按瓶子 ID / 作者 ID 搜索",
+              placeholder: "按瓶子 ID / 作者用户名 / 用户 ID 搜索",
               clearable: true,
               size: "small",
               style: "width:240px",
@@ -496,6 +513,23 @@ var app_default = defineComponent({
             { style: "font-size:12px;color:#909399" },
             "自动内容安全审核不可用时，用户投稿需在此通过预审后才会入海。"
           ),
+          h("div", { style: "display:flex;gap:12px;align-items:center;flex-wrap:wrap" }, [
+            h(el("el-input"), {
+              modelValue: pendingSearchInput.value,
+              placeholder: "按待审编号 / 作者用户名 / 用户 ID 搜索",
+              clearable: true,
+              size: "small",
+              style: "width:280px",
+              "onUpdate:modelValue": (value) => {
+                pendingSearchInput.value = value;
+              },
+              onKeydown: (event) => {
+                if (event.key === "Enter") applyPendingSearch();
+              },
+              onClear: applyPendingSearch
+            }),
+            h(el("el-button"), { size: "small", type: "primary", plain: true, onClick: applyPendingSearch }, () => "搜索")
+          ]),
           // 待审列表 + 待审详情两栏（与瓶子管理结构对称）
           h("div", { style: "display:flex;gap:12px;align-items:flex-start;flex:1;flex-wrap:wrap" }, [
             renderPendingListPane(),

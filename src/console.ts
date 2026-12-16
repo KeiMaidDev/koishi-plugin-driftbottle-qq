@@ -8,6 +8,7 @@ import type { Config, DiftInfo } from './index'
 import { CONSOLE_PANEL_AUTHORITY } from './console-permission'
 import type { BottleReportRegistry } from './report'
 import type { PendingSubmissionRegistry } from './pre-review'
+import { createDisplayNameBatchResolver, pickAdapterDisplayName } from './user-name'
 import {
   ConsoleService,
   consoleOperator,
@@ -18,6 +19,7 @@ import {
   type ConsoleStats,
   type ListBottlesQuery,
   type ListBottlesResult,
+  type ListPendingQuery,
   type ListPendingResult,
   type PanelChangeAction,
 } from './console-service'
@@ -25,15 +27,15 @@ import {
 declare module '@koishijs/console' {
   interface Events {
     'driftbottle-console/stats'(): ConsoleStats
-    'driftbottle-console/list'(query: ListBottlesQuery): ListBottlesResult
-    'driftbottle-console/bottle'(id: number): ConsoleBottleDetail | null
+    'driftbottle-console/list'(query: ListBottlesQuery): Promise<ListBottlesResult>
+    'driftbottle-console/bottle'(id: number): Promise<ConsoleBottleDetail | null>
     'driftbottle-console/ban'(id: number): Promise<ConsoleOpResult>
     'driftbottle-console/unban'(id: number): Promise<ConsoleOpResult>
     'driftbottle-console/delete-review'(id: number, reviewIndex: number): Promise<ConsoleOpResult>
     'driftbottle-console/dismiss-report'(id: number): Promise<ConsoleOpResult>
     'driftbottle-console/media-token'(): string
-    'driftbottle-console/pending-list'(): ListPendingResult
-    'driftbottle-console/pending-detail'(pendingId: number): ConsolePendingDetail | null
+    'driftbottle-console/pending-list'(query: ListPendingQuery): Promise<ListPendingResult>
+    'driftbottle-console/pending-detail'(pendingId: number): Promise<ConsolePendingDetail | null>
     'driftbottle-console/approve-pending'(pendingId: number): Promise<ConsoleOpResult>
     'driftbottle-console/reject-pending'(pendingId: number, reason: string): Promise<ConsoleOpResult>
   }
@@ -126,6 +128,40 @@ export const setupConsole = Object.assign(
 
   const logger = ctx.logger('driftbottle-console')
 
+  const resolveNames = createDisplayNameBatchResolver({
+    async readDatabaseNames(userIds) {
+      const database = ctx.get('database')
+      if (!database || !userIds.length) return new Map()
+      const bindings = await database.get('binding', { pid: { $in: userIds } }, ['aid', 'pid'])
+      const aids = [...new Set(bindings.map(binding => binding.aid))]
+      if (!aids.length) return new Map()
+      const users = await database.get('user', { id: { $in: aids } }, ['id', 'name'])
+      const namesByAid = new Map(users.map(user => [user.id, user.name]))
+      const names = new Map<string, string>()
+      for (const binding of bindings) {
+        const name = namesByAid.get(binding.aid)
+        if (name) names.set(binding.pid, name)
+      }
+      return names
+    },
+    async resolveBotName(userId) {
+      for (const bot of ctx.bots) {
+        try {
+          const user = await bot.getUser(userId)
+          const displayName = pickAdapterDisplayName(user)
+          if (displayName && displayName !== userId) return displayName
+        } catch {
+          // 当前机器人无法查询该用户时继续尝试其他机器人。
+        }
+      }
+      return ''
+    },
+    http: ctx.http,
+    uapisApiKey: config.uapisApiKey,
+    cacheTtlMs: Math.max(0, config.uapisCacheMinutes ?? 60) * 60_000,
+    enableQqNicknameApi: () => ctx.bots.some(bot => bot.platform === 'qq' || bot.platform === 'onebot'),
+  })
+
   const service = new ConsoleService({
     getBottles: () => glue.driftbottle.GetAllBottle(),
     persistBottle: (userId) => glue.driftbottle.updateStoreUser(userId),
@@ -138,6 +174,7 @@ export const setupConsole = Object.assign(
     notifyChange: (action) => glue.notifyChange(action),
     getPendingSubmissions: () => glue.pendingRegistry.listAll(),
     pendingType: (pending) => glue.driftbottle.driftbottleType(pending),
+    resolveNames,
     approvePending: (pendingId, operator) => glue.approvePending(pendingId, operator),
     rejectPending: (pendingId, operator, reason) => glue.rejectPending(pendingId, operator, reason),
   })
@@ -174,7 +211,8 @@ export const setupConsole = Object.assign(
     return result
   }, requireLogin)
 
-  ctx.console.addListener(`${CONSOLE_API_PREFIX}/pending-list`, () => service.listPending(), requireLogin)
+  ctx.console.addListener(`${CONSOLE_API_PREFIX}/pending-list`, (query) =>
+    service.listPending(query ?? {}), requireLogin)
   ctx.console.addListener(`${CONSOLE_API_PREFIX}/pending-detail`, (pendingId) =>
     service.getPending(Number(pendingId)), requireLogin)
   ctx.console.addListener(`${CONSOLE_API_PREFIX}/approve-pending`, async function (pendingId) {
