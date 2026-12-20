@@ -9,9 +9,6 @@
     "dist",
     "client"
   ],
-  "scripts": {
-    "build:client": "esbuild client/index.ts --bundle --format=esm --platform=browser --target=es2020 --charset=utf8 --outfile=dist/index.js --external:vue --external:@koishijs/client"
-  },
   "license": "MIT",
   "keywords": [
     "chatbot",
